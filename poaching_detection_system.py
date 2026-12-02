@@ -1,100 +1,136 @@
+"""Flag the frames of a video where a gunshot is heard while a person is visible.
+
+The audio track is cut into 1-second windows. YAMNet turns each window into an
+embedding, and a small dense classifier labels it gunshot or background. YOLO11n
+finds people in every frame. A frame with a person during a gunshot window is saved
+as a HIGH RISK alert, and a frame in a gunshot window with no person as a GUNSHOT
+DETECTED alert, both in <output-dir>/alerts/.
+
+Usage:
+    python poaching_detection_system.py [--input input.mp4] [--output-dir output] [--no-display]
+"""
+
+import argparse
+import os
+import subprocess
+from typing import NamedTuple
+
 import cv2
-import numpy as np
+import joblib
 import librosa
+import numpy as np
 import tensorflow as tf
 import tensorflow_hub as hub
-import joblib
-import subprocess
-import os
-from tensorflow.keras.models import load_model
 from tensorflow.keras import layers, models
 from ultralytics import YOLO
 
-
 MODEL_DIR = "models"
-OUTPUT_DIR = "output"
-ALERT_DIR = os.path.join(OUTPUT_DIR, "alerts")
-
-os.makedirs(ALERT_DIR, exist_ok=True)
+SAMPLE_RATE = 16000  # YAMNet expects 16 kHz mono audio
 
 
-yolo_model = YOLO(os.path.join(MODEL_DIR, "yolo11n.pt"))
-
-gunshot_model = models.Sequential([
-    layers.Input(shape=(1024,)),
-    layers.Dense(512, activation='relu'),
-    layers.BatchNormalization(),
-    layers.Dropout(0.4),
-
-    layers.Dense(256, activation='relu'),
-    layers.BatchNormalization(),
-    layers.Dropout(0.3),
-
-    layers.Dense(128, activation='relu'),
-    layers.Dropout(0.2),
-
-    layers.Dense(2, activation='softmax')
-])
-
-gunshot_model.load_weights(os.path.join(MODEL_DIR, "gunshot_detection_model_sliding.h5"))
-label_encoder = joblib.load(os.path.join(MODEL_DIR, "label_encoder.pkl"))
-yamnet_model = hub.load("https://tfhub.dev/google/yamnet/1")
+class Models(NamedTuple):
+    yolo: object
+    gunshot: object
+    label_encoder: object
+    yamnet: object
 
 
+def load_models():
+    yolo_model = YOLO(os.path.join(MODEL_DIR, "yolo11n.pt"))
 
-def extract_audio(video_path, audio_path=os.path.join(OUTPUT_DIR, "temp_audio.wav")):
+    gunshot_model = models.Sequential([
+        layers.Input(shape=(1024,)),
+        layers.Dense(512, activation='relu'),
+        layers.BatchNormalization(),
+        layers.Dropout(0.4),
+
+        layers.Dense(256, activation='relu'),
+        layers.BatchNormalization(),
+        layers.Dropout(0.3),
+
+        layers.Dense(128, activation='relu'),
+        layers.Dropout(0.2),
+
+        layers.Dense(2, activation='softmax')
+    ])
+    gunshot_model.load_weights(os.path.join(MODEL_DIR, "gunshot_detection_model_sliding.h5"))
+
+    label_encoder = joblib.load(os.path.join(MODEL_DIR, "label_encoder.pkl"))
+    yamnet_model = hub.load("https://tfhub.dev/google/yamnet/1")
+
+    return Models(yolo_model, gunshot_model, label_encoder, yamnet_model)
+
+
+def extract_audio(video_path, audio_path):
+    """Write the video's audio track as 16 kHz mono WAV, and stop with a message if ffmpeg fails."""
 
     command = [
         "ffmpeg",
         "-y",
         "-i", video_path,
         "-ac", "1",
-        "-ar", "16000",
+        "-ar", str(SAMPLE_RATE),
         audio_path
     ]
 
-    subprocess.run(
-        command,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL
-    )
+    try:
+        subprocess.run(command, check=True, capture_output=True)
+    except FileNotFoundError:
+        raise SystemExit("ffmpeg was not found on PATH. Install it first (see requirements.txt).")
+    except subprocess.CalledProcessError as error:
+        lines = error.stderr.decode(errors="replace").strip().splitlines()
+        reason = lines[-1] if lines else "unknown error"
+        raise SystemExit(f"ffmpeg could not extract the audio of {video_path}: {reason}")
 
     return audio_path
 
 
-def predict_gunshot(audio_segment):
+def audio_window_index(frame_index, fps):
+    """The 1-second audio window that plays during a frame, from the frame's timestamp."""
+    return int(frame_index / fps)
 
-    scores, embeddings, spectrogram = yamnet_model(audio_segment)
+
+def predict_gunshot(audio_segment, loaded):
+
+    scores, embeddings, spectrogram = loaded.yamnet(audio_segment)
     embedding = tf.reduce_mean(embeddings, axis=0).numpy()
     embedding = embedding.reshape(1, -1)
 
-    pred = gunshot_model.predict(embedding, verbose=0)
-    label = label_encoder.inverse_transform([np.argmax(pred)])
+    pred = loaded.gunshot.predict(embedding, verbose=0)
+    label = loaded.label_encoder.inverse_transform([np.argmax(pred)])
 
     return label[0]
 
 
-def process_video(video_path):
+def process_video(video_path, loaded, output_dir="output", display=True):
 
-    audio_path = extract_audio(video_path)
-    audio, sr = librosa.load(audio_path, sr=16000)
+    alert_dir = os.path.join(output_dir, "alerts")
+    os.makedirs(alert_dir, exist_ok=True)
+
+    audio_path = extract_audio(video_path, os.path.join(output_dir, "temp_audio.wav"))
+    audio, sr = librosa.load(audio_path, sr=SAMPLE_RATE)
+
     cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise SystemExit(f"Could not open the video {video_path}")
     fps = cap.get(cv2.CAP_PROP_FPS)
+    if not fps or fps <= 0:
+        raise SystemExit(f"Could not read the frame rate of {video_path}")
 
-    frame_count = 0
-    audio_pointer = 0
     window_size = int(sr * 1)
-
+    frame_count = 0
+    current_window = -1
     gunshot_flag = False
+    saved = {"high_risk": 0, "gunshot": 0}
 
-    while cap.isOpened():
+    while True:
         ret, frame = cap.read()
-        
+
         if not ret:
             break
 
         human_detected = False
-        results = yolo_model(frame, verbose=False)
+        results = loaded.yolo(frame, verbose=False)
 
         for result in results:
             for box in result.boxes:
@@ -117,19 +153,17 @@ def process_video(video_path):
                                 (0,255,0),
                                 2)
 
-
-        if frame_count % int(fps) == 0:
-            audio_segment = audio[audio_pointer:audio_pointer+window_size]
+        # Classify the audio window that plays during this frame, once per window, so the
+        # audio stays aligned with the video at any frame rate.
+        window = audio_window_index(frame_count, fps)
+        if window != current_window:
+            current_window = window
+            audio_segment = audio[window * window_size:(window + 1) * window_size]
 
             if len(audio_segment) == window_size:
-                label = predict_gunshot(audio_segment)
-
-                if label == "gunshot":
-                    gunshot_flag = True
-                else:
-                    gunshot_flag = False
-
-            audio_pointer += window_size
+                gunshot_flag = predict_gunshot(audio_segment, loaded) == "gunshot"
+            else:
+                gunshot_flag = False  # a partial last window is not classified
 
         if human_detected and gunshot_flag:
             cv2.putText(frame,
@@ -140,8 +174,8 @@ def process_video(video_path):
                         (0,0,255),
                         3)
 
-            cv2.imwrite(os.path.join(ALERT_DIR, f"high_risk_{frame_count}.jpg"), frame)
-
+            cv2.imwrite(os.path.join(alert_dir, f"high_risk_{frame_count}.jpg"), frame)
+            saved["high_risk"] += 1
 
         elif gunshot_flag:
 
@@ -153,8 +187,8 @@ def process_video(video_path):
                         (0,165,255),
                         3)
 
-            cv2.imwrite(os.path.join(ALERT_DIR, f"gunshot_{frame_count}.jpg"), frame)
-
+            cv2.imwrite(os.path.join(alert_dir, f"gunshot_{frame_count}.jpg"), frame)
+            saved["gunshot"] += 1
 
         elif human_detected:
 
@@ -166,16 +200,39 @@ def process_video(video_path):
                         (255,255,0),
                         2)
 
-        cv2.imshow("Poaching Detection System", frame)
+        if display:
+            cv2.imshow("Poaching Detection System", frame)
 
-        if cv2.waitKey(1) & 0xFF == 27:
-            break
+            if cv2.waitKey(1) & 0xFF == 27:  # Esc stops early
+                break
 
         frame_count += 1
 
-
     cap.release()
-    cv2.destroyAllWindows()
+    if display:
+        cv2.destroyAllWindows()
+
+    print(f"{frame_count} frames processed: {saved['high_risk']} high-risk and "
+          f"{saved['gunshot']} gunshot-only frames saved to {alert_dir}")
+    return saved
 
 
-process_video("input.mp4")
+def main():
+    parser = argparse.ArgumentParser(
+        description="Flag the frames of a video where a gunshot is heard while a person is visible.")
+    parser.add_argument("--input", default="input.mp4",
+                        help="video file to analyze (default: input.mp4)")
+    parser.add_argument("--output-dir", default="output",
+                        help="folder for the extracted audio and the alert frames (default: output)")
+    parser.add_argument("--no-display", action="store_true",
+                        help="do not open a preview window (for servers and containers)")
+    args = parser.parse_args()
+
+    if not os.path.isfile(args.input):
+        raise SystemExit(f"Input video not found: {args.input}")
+
+    process_video(args.input, load_models(), args.output_dir, display=not args.no_display)
+
+
+if __name__ == "__main__":
+    main()
