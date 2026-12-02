@@ -1,100 +1,73 @@
-# Intelligent Poaching Detection System using Audio-Visual Deep Learning 
+# Poaching Detection from Video: Gunshot Audio plus Person Detection
 
-## Overview
-This project presents an intelligent, multi-modal surveillance system designed to detect potential wildlife poaching activities through the combined use of audio and visual deep learning models. The system integrates gunshot detection using audio classification with human detection using computer vision, enabling a more robust and reliable approach to identifying suspicious events in protected environments.
+This project flags the moments in a video where a gunshot is heard while a person is visible, as a prototype for anti-poaching monitoring in protected areas. It combines an audio classifier (YAMNet embeddings and a small dense network) with a person detector (YOLO11n).
 
-The architecture leverages YAMNet for audio feature extraction, a Convolutional Neural Network (CNN) for gunshot classification, and a YOLO-based model for real-time human detection. By fusing insights from both modalities, the system reduces false positives and enhances detection accuracy in real-world scenarios.
+## How it works
 
----
+1. **Audio.** ffmpeg extracts the video's audio track at 16 kHz mono. Each 1-second window goes through YAMNet, a model pretrained on AudioSet, whose 1024-dimensional embeddings are averaged and classified as gunshot or background by a fully connected network (Dense 512, 256 and 128, with batch normalization and dropout).
+2. **Video.** YOLO11n, with its COCO weights, finds people in every frame.
+3. **Decision.** Each frame is matched to the audio window that plays at its timestamp:
+   - a person during a gunshot window: **HIGH RISK: HUMAN + GUNSHOT**, saved as `output/alerts/high_risk_<frame>.jpg`
+   - a gunshot window with no person: **GUNSHOT DETECTED**, saved as `output/alerts/gunshot_<frame>.jpg`
+   - a person with no gunshot: **HUMAN DETECTED**, shown in the preview window only
 
-## System Architecture
-The system follows a dual-stage detection pipeline:
+## Sample output
 
-1. **Audio-Based Gunshot Detection**
-   - Audio input is processed using YAMNet to extract high-level embeddings.
-   - Extracted features are passed into a CNN classifier trained to distinguish gunshot sounds from environmental noise.
+The repository includes a sample clip, `input.mp4` (about 20 seconds), and the frames the pipeline flagged on it in [`output/alerts/`](output/alerts): 67 high-risk frames and 49 gunshot-only frames. They were saved by an earlier version of the script; the current version aligns the audio with the video more precisely, so a new run can flag slightly different frames.
 
-2. **Visual Human Detection**
-   - Video or image frames are processed using a YOLO-based object detection model.
-   - The model identifies human presence within the monitored area.
+## Quickstart
 
-3. **Decision Logic**
-   - Alerts are triggered when both gunshot detection and human presence are identified within a temporal window.
-   - This multi-modal validation improves reliability and reduces false alarms.
+You need Python 3.10 to 3.12 and ffmpeg on your PATH (`requirements.txt` lists where to get it).
 
----
+```
+python -m venv .venv
+source .venv/bin/activate        # on Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python poaching_detection_system.py --input input.mp4
+```
 
-## Key Features
-- Multi-modal detection combining audio and visual intelligence  
-- Gunshot detection using YAMNet embeddings and CNN classification  
-- Real-time human detection using YOLO architecture  
-- Reduced false positives through cross-modal validation  
-- Scalable pipeline for integration with automated alert systems  
-- Modular design enabling independent model improvements  
+The first run downloads YAMNet from TensorFlow Hub. A preview window shows each annotated frame (Esc stops early); `--no-display` runs without it, and `--output-dir` changes where the audio and the alert images go (default `output`).
 
----
+## Training notebooks
 
-## Technology Stack
-- **Programming Language:** Python  
+- **`audio-train.ipynb`** (Kaggle). Approach 1 labels each file by its peak loudness and is not used. Approach 2 cuts the audio into 1-second windows every 0.5 seconds (65,823 windows) and trains the classifier the pipeline loads, `models/gunshot_detection_model_sliding.h5`.
+- **`human_detect_train.ipynb`** (Colab). Fine-tunes YOLO11n on a one-class people dataset (2,702 training and 373 validation images, 50 epochs). The pipeline does not load these weights yet; it uses the stock COCO YOLO11n in `models/`.
 
-- **Audio Processing:**
-  - TensorFlow / TensorFlow Hub (YAMNet)
-  - Librosa
-  - NumPy  
+## Results
 
-- **Deep Learning:**
-  - Convolutional Neural Networks (CNN)
-  - PyTorch / TensorFlow  
+| Component | Data | Reported | Caveat |
+|---|---|---|---|
+| Gunshot classifier | 13,165 one-second test windows | accuracy 0.99; gunshot precision 0.97, recall 0.98, F1 0.97 | The windows overlap by half and were split at random, and the test windows also chose the stopping epoch, so windows from the same recording sit on both sides. Read it as an optimistic estimate, not a held-out one. |
+| Person detector (fine-tuned) | 373 validation images | precision 0.905, recall 0.840, mAP50 0.916, mAP50-95 0.656 | The same images chose the best epoch, and the pipeline does not use these weights yet. |
+| Combined alert | the sample clip | not measured | No labeled video has been evaluated yet. |
 
-- **Computer Vision:**
-  - OpenCV  
-  - Ultralytics YOLO  
+## Limitations
 
-- **Visualization and Utilities:**
-  - Matplotlib  
-  - Scikit-learn  
+- The classifier was trained on standardized embeddings, but the scaler was not saved, so the pipeline feeds it unscaled embeddings. Until the audio notebook is re-run to save the scaler, live predictions can differ from the notebook's numbers.
+- The audio numbers above are optimistic (see Results); an honest estimate needs a split by recording.
+- The pipeline uses the stock COCO YOLO11n weights, not the fine-tuned ones.
+- The script saves one image per flagged frame, so a 20-second clip can produce over a hundred near-identical images.
 
----
+## Project structure
 
-## Model Details
+- `poaching_detection_system.py`: the pipeline (audio extraction, both detectors, the decision rule and the alert images)
+- `audio-train.ipynb`: training of the gunshot classifier (Kaggle)
+- `human_detect_train.ipynb`: fine-tuning of YOLO11n (Colab)
+- `models/`: `gunshot_detection_model_sliding.h5` (the classifier the pipeline loads), `gunshot_detection_model.h5` (Approach 1, not used), `label_encoder.pkl` and `yolo11n.pt` (stock COCO weights)
+- `input.mp4` and `output/`: the sample clip and its flagged frames
+- `requirements.txt`
 
-### Audio Model
-- Feature extractor: YAMNet (pretrained on AudioSet)  
-- Input: Raw audio (.wav)  
-- Output: Embeddings used for classification  
-- Classifier: CNN trained for binary classification (gunshot vs non-gunshot)  
+## Next steps
 
-### Visual Model
-- Model: YOLO-based object detector  
-- Task: Human detection in video/image frames  
-- Optimized for real-time inference  
+- Save the embedding scaler with the classifier, and re-run the audio notebook with a split by recording.
+- Load the fine-tuned person detector and report its numbers on a held-out set.
+- Evaluate the combined alert on labeled video, and save one image per event instead of one per frame.
 
----
+## Data and model credits
 
-## Future Enhancements
-- Integration of real-time alert systems (SMS, email, dashboard)  
-- Deployment on edge devices (Raspberry Pi, Jetson Nano)  
-- Drone-based surveillance integration  
-- Temporal event correlation using sequence models (LSTM/Transformers)  
-- Cloud-based monitoring and data aggregation  
+- **Gunshot audio:** [Gunshot Detection Dataset (Custom)](https://www.kaggle.com/datasets/shagnikguha/gunshot-detection-dataset-custom) by shagnikguha on Kaggle (license not stated). Its file names follow the naming scheme of UrbanSound8K (J. Salamon, C. Jacoby and J. P. Bello, "A Dataset and Taxonomy for Urban Sound Research", ACM Multimedia 2014), whose clips are licensed CC BY-NC 3.0.
+- **People images:** [People Detection](https://universe.roboflow.com/arizona-state-university-kgkyn/people-detection-jhhbd), version 1, by Arizona State University on Roboflow Universe (CC BY 4.0).
+- **[YAMNet](https://www.kaggle.com/models/google/yamnet)** by Google (Apache 2.0), loaded through TensorFlow Hub.
+- **[YOLO11](https://docs.ultralytics.com/models/yolo11/)** by Ultralytics (AGPL-3.0).
 
----
-
-## Applications
-- Wildlife sanctuaries and national parks  
-- Forest surveillance systems  
-- Anti-poaching enforcement operations  
-- Smart environmental monitoring solutions  
-
----
-
-## Contributing
-Contributions are welcome. Please fork the repository and submit a pull request with clear documentation of changes.
-
----
-
-## Acknowledgements
-- TensorFlow Hub (YAMNet) for audio feature extraction  
-- Ultralytics YOLO for object detection  
-- OpenCV for computer vision utilities  
-- Open-source contributions in machine learning and conservation technology  
+No training dataset is redistributed in this repository.
